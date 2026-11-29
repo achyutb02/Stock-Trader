@@ -94,6 +94,7 @@ limits, and reports every action as soon as it is done:
 - At most 2 new positions a day, at most $40 at risk on each new option, all options at or under 50% of the account, max order $110.
 - Every buy gets its GTC stop right after the fill. Stops follow the exit ladder and are only ever raised.
 - Pause rule: if the account is down 10% in a day, no new entries for the rest of that day. If it is 15% or more below its high, no new entries that day, and every later new bet is $25 or less until the account is back above that line. Exits and stop raises always continue.
+- **Option exception (owner, Nov 29, 2026: "Raise"):** while the account is under the pause line, a single-leg option may cost up to $40 at risk (premium $0.40 or less), under these guardrails: only one option open at a time; the turn is confirmed and every liquidity gate passes; the 50% premium stop goes in right after the fill; shares stay at $25 or less. One losing option sends options back to $25 until the next winning trade. The down-10%-in-a-day pause still blocks all entries.
 - Never ask the owner (owner, Nov 10, 2026: "You are in autopilot, don't ask me"). Decide and act inside these limits, then report what was done.
 - No margin, no short sales, no money moved in or out.
 - The owner can end autopilot at any time by saying "stop autopilot".
