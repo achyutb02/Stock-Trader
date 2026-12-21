@@ -19,7 +19,17 @@ What blocks an order:
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
   blocked       a ticker on your "blocked" list
-  size          under min_order_usd, over max_order_usd
+  size          under min_order_usd, over max_order_usd; an option buy over
+                max_option_usd (options are valued at qty x price x 100)
+  option gates  for an option BUY, each one only when set in the config:
+                expiry sooner than option_min_days_to_expiry (read from the
+                OCC symbol); a bid/ask wider than option_max_spread_pct of the
+                middle; open interest under option_min_open_interest; delta
+                outside option_delta_min .. option_delta_max. The live numbers
+                ride on the order: "quote": {"bid", "ask", "open_interest",
+                "delta"}. A missing number a gate needs blocks the order.
+                A limit under the middle of the market only warns: it will
+                probably not fill.
   position      the stock would be over max_position_pct of the account
   cash          the buy would dip into your cash buffer, or need margin
   short         selling more than you hold, unless "allow_short": true
@@ -43,7 +53,9 @@ import sys
 DEFAULTS = {
     "budget": None, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000,
     "min_order_usd": 5, "max_orders_per_day": 10, "paper": True, "blocked": [],
-    "allow_options": False, "allow_margin": False, "allow_short": False,
+    "allow_options": False, "allow_margin": False, "allow_short": False, "max_option_usd": None,
+    "option_min_days_to_expiry": None, "option_max_spread_pct": None,
+    "option_min_open_interest": None, "option_delta_min": None, "option_delta_max": None,
 }
 ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
                  "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
@@ -52,6 +64,7 @@ ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "
 TYPES = {"market", "limit", "stop", "stop_limit", "trailing_stop"}
 TIFS = {"day", "gtc", "opg", "cls", "ioc", "fok"}
 OCC = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
+OCC_DATE = re.compile(r"^[A-Z]{1,6}(\d{2})(\d{2})(\d{2})[CP]\d{8}$")
 TICKER = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
 CENT = 0.005
 
@@ -113,12 +126,86 @@ def account(cfg, portfolio, prices):
             n = sum(_f(l.get("shares")) or 0 for l in p.get("lots", []))
         shares[t] = shares.get(t, 0) + n
         if prices.get(t):
-            values[t] = shares[t] * prices[t]
+            mult = (float(p.get("multiplier") or 100)
+                    if OCC.match(t.replace(" ", "")) else 1.0)
+            values[t] = shares[t] * prices[t] * mult
         else:
             basis = sum(_f(l.get("cost")) or 0 for l in p.get("lots", []))
             values[t] = basis
             warnings.append("no price for %s: valued at its cost basis %s" % (t, money(basis)))
     return {"cash": cash, "shares": shares, "values": values}, warnings
+
+
+def option_expiry(sym):
+    """Expiry date written in an OCC option symbol (VALE261218C00012000 -> 2026-12-18)."""
+    m = OCC_DATE.match(str(sym).replace(" ", "").upper())
+    if not m:
+        return None
+    try:
+        return datetime.date(2000 + int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def option_gates(order, sym, cfg, today):
+    """Entry rules for an option BUY. Each gate is off until its config key is
+    set. The live quote rides on the order: "quote": {"bid", "ask",
+    "open_interest", "delta"}. Returns (reasons that block, warnings)."""
+    reasons, warns = [], []
+    min_days = cfg.get("option_min_days_to_expiry")
+    if min_days is not None:
+        exp = option_expiry(sym)
+        if exp is None:
+            reasons.append("expiry: cannot read the expiry date in %s" % sym)
+        else:
+            left = (exp - datetime.date.fromisoformat(today)).days
+            if left < int(min_days):
+                reasons.append("expiry: %s expires in %d days, under your %d-day minimum"
+                               % (sym, left, int(min_days)))
+    q = order.get("quote") or {}
+    bid, ask = _f(q.get("bid")), _f(q.get("ask"))
+    two_sided = bid is not None and ask is not None and 0 <= bid <= ask and ask > 0
+    mid = (bid + ask) / 2.0 if two_sided else None
+
+    max_spread = cfg.get("option_max_spread_pct")
+    if max_spread is not None:
+        if not two_sided:
+            reasons.append("quote: put the live bid and ask on the order "
+                           "(\"quote\": {\"bid\": ..., \"ask\": ...}) so the spread can be checked")
+        else:
+            wide = 100.0 * (ask - bid) / mid
+            if wide > float(max_spread) + 1e-9:
+                reasons.append("liquidity: bid $%.2f / ask $%.2f is %.0f%% of the middle, over your "
+                               "%s%% limit; a market this wide costs too much to get in and out of"
+                               % (bid, ask, wide, _pct(max_spread)))
+    min_oi = cfg.get("option_min_open_interest")
+    if min_oi is not None:
+        oi = _f(q.get("open_interest"))
+        if oi is None:
+            reasons.append("quote: put the open interest on the order (\"quote\": {\"open_interest\": ...})")
+        elif oi < float(min_oi):
+            reasons.append("liquidity: open interest %d is under your %d minimum" % (oi, int(min_oi)))
+    lo, hi = cfg.get("option_delta_min"), cfg.get("option_delta_max")
+    if lo is not None or hi is not None:
+        delta = _f(q.get("delta"))
+        if delta is None:
+            reasons.append("quote: put the delta on the order (\"quote\": {\"delta\": ...})")
+        else:
+            d = abs(delta)
+            if lo is not None and d < float(lo) - 1e-9:
+                reasons.append("odds: delta %.2f is under your %.2f minimum (a long shot)" % (d, float(lo)))
+            if hi is not None and d > float(hi) + 1e-9:
+                reasons.append("odds: delta %.2f is over your %.2f maximum" % (d, float(hi)))
+
+    limit = _f(order.get("limit_price"))
+    if two_sided and limit is not None:
+        if limit < mid - CENT:
+            warns.append("fill: your $%.2f limit is under the $%.3f middle of the market (bid $%.2f, "
+                         "ask $%.2f); it will probably not fill. Bid the middle or a cent or two over"
+                         % (limit, mid, bid, ask))
+        elif limit > ask + CENT:
+            warns.append("fill: your $%.2f limit is over the $%.2f ask; you would overpay" % (limit, ask))
+    return reasons, warns
 
 
 def placed_today(state, today):
@@ -154,6 +241,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None):
         tif = str(o.get("time_in_force", "day")).strip().lower()
         qty, notional = o.get("qty"), o.get("notional")
         value = None
+        is_option = bool(sym and OCC.match(sym.replace(" ", "")))
+        mult = float(o.get("multiplier") or 100) if is_option else 1.0
 
         # format
         if not sym:
@@ -187,12 +276,16 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None):
                          % (o.get("order_class") or "advanced_instructions"))
 
         # asset
-        if sym and OCC.match(sym.replace(" ", "")):
+        if is_option:
             if not c.get("allow_options"):
                 reasons.append("asset: %s is an option contract; options are off "
                                "(\"allow_options\": false)" % sym)
             else:
-                warns.append("option order: options can lose 100%% of what you pay")
+                warns.append("option order: options can lose 100% of what you pay")
+                if side == "buy":
+                    gate_reasons, gate_warns = option_gates(o, sym.replace(" ", ""), c, today)
+                    reasons.extend(gate_reasons)
+                    warns.extend(gate_warns)
         elif sym and ("/" in sym or not TICKER.match(sym)):
             reasons.append("asset: %s does not look like a US stock or ETF ticker; "
                            "this pack trades stocks and ETFs only" % sym)
@@ -213,7 +306,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None):
             value = _f(notional)
         elif qty is not None and _f(qty):
             if ref:
-                value = _f(qty) * ref
+                value = _f(qty) * ref * mult
             else:
                 reasons.append("price: no price for %s to size a %s-share order; add it to "
                                "trader/prices.json (trader-alerts: alerts.py quote %s --write)"
@@ -226,6 +319,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None):
             if c.get("max_order_usd") and value > float(c["max_order_usd"]) + CENT:
                 reasons.append("size: %s is over your %s max order"
                                % (money(value), money(c["max_order_usd"])))
+            if (is_option and side == "buy" and c.get("max_option_usd")
+                    and value > float(c["max_option_usd"]) + CENT):
+                reasons.append("size: %s of options is over your %s max per option trade"
+                               % (money(value), money(c["max_option_usd"])))
 
         # account effects, simulated in order
         cash = acct["cash"]
@@ -277,17 +374,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None):
                 acct["cash"] -= value
                 acct["values"][sym] = acct["values"].get(sym, 0.0) + value
                 if ref:
-                    acct["shares"][sym] = held + value / ref
+                    acct["shares"][sym] = held + value / (ref * mult)
             else:
                 acct["cash"] += value
                 acct["values"][sym] = max(acct["values"].get(sym, 0.0) - value, 0.0)
                 if qty is not None:
                     acct["shares"][sym] = held - _f(qty)
                 elif ref:
-                    acct["shares"][sym] = held - value / ref
+                    acct["shares"][sym] = held - value / (ref * mult)
         results.append({
             "index": i, "symbol": sym, "side": side,
-            "amount": money(_f(notional) or 0) if notional is not None else ("%s shares" % qty),
+            "amount": money(_f(notional) or 0) if notional is not None else ("%s %s" % (qty, "contracts" if is_option else "shares")),
             "value_usd": round(value, 2) if value is not None else None,
             "fingerprint": fingerprint(o), "verdict": verdict,
             "reasons": reasons, "warnings": warns,
