@@ -32,6 +32,7 @@ Weak points, biggest first:
 4. **Priced to fill.** Limit = the middle plus 1 or 2 cents (the broker's high-fill price). The proposal states a max price; the yes covers one re-price up to that max 15 minutes later. Never bid under the middle.
 5. **Live prices only.** Firm prices come after 9:45 am ET from live quotes. Before the open the report gives a ready list: up to 3 candidates, each with its trigger and max price (`trader/ready.json`).
 6. **Two strikes.** An idea that missed twice is dropped for the week.
+7. **Pullback re-entry (owner, Dec 20, 2026).** If a ready-list stock gaps up past its trigger at the open (too far above its max price to buy, as OSCR and IREN did), it is not dropped. If it comes back to within 1% of its trigger later that same day, before 3:30 pm ET, buy it then, as long as every other rule still passes at that moment (turn still confirmed, live quote inside the liquidity gates, option premium $0.40 or less, within the day's new-position limit). The stop and the exit ladder are set from the actual fill. If it does not come back that day, the idea moves to the next day's ready list only if it still meets the turn rule. The $0.40 premium cap stays (owner, Dec 20, 2026).
 
 ## Exit ladder
 
